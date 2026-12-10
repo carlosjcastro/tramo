@@ -5,6 +5,7 @@ import httpx
 from ollama import Client, ResponseError
 from pydantic import BaseModel
 
+from app import tracing
 from app.errors import AppError
 
 logger = logging.getLogger("tramo")
@@ -33,9 +34,9 @@ class OllamaLLM:
         self._extra = {} if think is None else {"think": think}
 
     def ask(self, system: str, user: str, schema: type[T], check: Callable[[T], None] | None = None) -> T:
-        for _ in range(self._attempts):
+        for attempt in range(1, self._attempts + 1):
             try:
-                return self._attempt(system, user, schema, check)
+                return self._attempt(system, user, schema, check, attempt)
             except ValueError as error:
                 logger.warning("Invalid model output: %s", error)
             except ResponseError as error:
@@ -51,18 +52,24 @@ class OllamaLLM:
             return False
         return self.model in installed or f"{self.model}:latest" in installed
 
-    def _attempt(self, system: str, user: str, schema: type[T], check: Callable[[T], None] | None) -> T:
-        response = self._client.chat(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            format=schema.model_json_schema(),
-            options={"temperature": 0, "num_ctx": self._num_ctx},
-            **self._extra,
-        )
-        result = schema.model_validate_json(response.message.content)
-        if check:
-            check(result)
-        return result
+    def _attempt(self, system: str, user: str, schema: type[T], check: Callable[[T], None] | None, attempt: int) -> T:
+        with tracing.model_call(self.model, schema.__name__, system, user, self._num_ctx, attempt) as span:
+            response = self._client.chat(
+                model=self.model,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                format=schema.model_json_schema(),
+                options={"temperature": 0, "num_ctx": self._num_ctx},
+                **self._extra,
+            )
+            tracing.record_response(span, response, self._num_ctx)
+            try:
+                result = schema.model_validate_json(response.message.content)
+                if check:
+                    check(result)
+            except ValueError as error:
+                tracing.mark_invalid(span, error)
+                raise
+            return result
 
     def _response_failure(self, error: ResponseError) -> LLMError:
         if error.status_code == 404:
