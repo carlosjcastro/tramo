@@ -1,5 +1,6 @@
 from typing import Iterator
 
+from app import tracing
 from app.advisor import Advisor
 from app.assessment import TopicAssessor
 from app.domain import Progress, Report, TopicMatch
@@ -59,44 +60,63 @@ class EquivalenceService:
         return report
 
     def analyze_events(self, source_text: str, target_text: str) -> Iterator[Progress | Report]:
-        tracker = ProgressTracker()
-        yield tracker.event("extracting_origin")
-        origin = self._extractor.extract(source_text)
-        tracker.advance(EXTRACT_UNITS)
-        yield tracker.event("extracting_target")
-        destination = self._extractor.extract(target_text)
-        tracker.advance(EXTRACT_UNITS)
-        if not origin.topics or not destination.topics:
-            raise ValueError(NO_TOPICS)
-        matches = yield from self._assess(origin, destination, tracker)
-        report = self._policy.evaluate(matches)
-        yield tracker.event("advising")
-        recommendation = self._advisor.recommend(report)
-        tracker.advance(ADVISE_UNITS)
-        yield tracker.event("finished")
-        warnings = self._warnings(source_text, target_text, origin, destination)
-        yield report.model_copy(update={"recommendation": recommendation, "model": self._model, "warnings": warnings})
+        with tracing.agent_run(self._model, len(source_text), len(target_text)) as agent:
+            tracker = ProgressTracker()
+            yield tracker.event("extracting_origin")
+            with tracing.under(agent):
+                origin = self._extractor.extract(source_text)
+            tracker.advance(EXTRACT_UNITS)
+            yield tracker.event("extracting_target")
+            with tracing.under(agent):
+                destination = self._extractor.extract(target_text)
+            tracker.advance(EXTRACT_UNITS)
+            if not origin.topics or not destination.topics:
+                raise ValueError(NO_TOPICS)
+            matches = yield from self._assess(origin, destination, tracker, agent)
+            with tracing.under(agent):
+                report = self._apply_policy(matches)
+            yield tracker.event("advising")
+            with tracing.under(agent):
+                recommendation = self._advisor.recommend(report)
+            tracker.advance(ADVISE_UNITS)
+            yield tracker.event("finished")
+            with tracing.under(agent):
+                warnings = self._warnings(source_text, target_text, origin, destination)
+            by_model = origin.by_model and destination.by_model
+            tracing.finish_agent(agent, report, len(origin.topics), by_model, len(warnings))
+            yield report.model_copy(update={"recommendation": recommendation, "model": self._model, "warnings": warnings})
 
     def recompute(self, matches: list[TopicMatch]) -> Report:
         return self._policy.evaluate(matches).model_copy(update={"model": self._model})
 
     def _assess(
-        self, origin: Extraction, destination: Extraction, tracker: ProgressTracker
+        self, origin: Extraction, destination: Extraction, tracker: ProgressTracker, agent: object
     ) -> Iterator[Progress | list[TopicMatch]]:
         count = self._assessor.batch_count(len(destination.topics))
         tracker.plan(count)
         matches: list[TopicMatch] = []
         yield tracker.event("assessing", 1, count)
-        for number, batch in enumerate(self._assessor.assess_batches(origin.topics, destination.topics), 1):
-            matches += batch
+        batches = self._assessor.assess_batches(origin.topics, destination.topics)
+        for number in range(1, count + 1):
+            with tracing.under(agent):
+                matches += next(batches)
             tracker.advance(BATCH_UNITS)
             if number < count:
                 yield tracker.event("assessing", number + 1, count)
         return matches
 
+    def _apply_policy(self, matches: list[TopicMatch]) -> Report:
+        with tracing.tool_call("apply_equivalence_rule", f"{len(matches)} assessed topics") as span:
+            report = self._policy.evaluate(matches)
+            tracing.tool_result(span, f"Coverage {round(report.coverage * 100)}%, verdict {report.verdict.value}")
+        return report
+
     def _warnings(self, source_text: str, target_text: str, origin: Extraction, destination: Extraction) -> list[str]:
         warnings = []
-        if looks_like_injection(clean_input(f"{source_text}\n{target_text}")):
+        with tracing.tool_call("check_injection", f"{len(source_text) + len(target_text)} characters") as span:
+            suspicious = looks_like_injection(clean_input(f"{source_text}\n{target_text}"))
+            tracing.tool_result(span, "suspicious instructions found" if suspicious else "no instructions found")
+        if suspicious:
             warnings.append(INJECTION_WARNING)
         if not (origin.by_model and destination.by_model):
             warnings.append(FALLBACK_WARNING)

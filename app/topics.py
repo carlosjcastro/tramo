@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel
 
+from app import tracing
 from app.domain import Topic
 from app.llm import INVALID_OUTPUT, LLMError, StructuredLLM
 from app.sanitize import clean_input
@@ -57,4 +58,7 @@ class TopicExtractor:
         except LLMError as error:
             if error.code != INVALID_OUTPUT:
                 raise
-            return Extraction(split_topics(text), by_model=False)
+            with tracing.tool_call("split_topics_by_rules", f"{len(text)} characters") as span:
+                topics = split_topics(text)
+                tracing.tool_result(span, f"{len(topics)} topics")
+            return Extraction(topics, by_model=False)

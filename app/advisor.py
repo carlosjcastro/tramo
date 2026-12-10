@@ -2,6 +2,7 @@ import re
 
 from pydantic import BaseModel
 
+from app import tracing
 from app.domain import Report, Status, TopicMatch, Verdict
 from app.llm import StructuredLLM
 
@@ -65,6 +66,10 @@ def keep_verified_sentences(text: str, allowed: set[int]) -> str | None:
     return " ".join(kept) or None
 
 
+def sentence_count(text: str) -> int:
+    return len([part for part in SENTENCE_BREAK.split(text.strip()) if part])
+
+
 def build_prompt(report: Report) -> str:
     counts = {status: sum(match.status is status for match in report.matches) for status in Status}
     open_topics = [match for match in report.matches if match.status is not Status.covered]
@@ -96,4 +101,9 @@ class Advisor:
 
     def recommend(self, report: Report) -> str | None:
         text = self._llm.ask(SYSTEM_PROMPT, build_prompt(report), Recommendation).recommendation
-        return keep_verified_sentences(text, allowed_numbers(report))
+        written = sentence_count(text)
+        with tracing.tool_call("verify_recommendation", f"{written} sentences") as span:
+            verified = keep_verified_sentences(text, allowed_numbers(report))
+            kept = sentence_count(verified or "")
+            tracing.tool_result(span, f"{kept} kept, {written - kept} removed for unverified numbers")
+        return verified
