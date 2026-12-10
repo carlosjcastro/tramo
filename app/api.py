@@ -22,6 +22,7 @@ from app.llm import StructuredLLM
 from app.ratelimit import RateLimitError
 from app.sanitize import clean_input, safe_filename
 from app.service import EquivalenceService
+from app.telemetry import init_telemetry
 
 STATIC_DIR = Path(__file__).parent / "static"
 logger = logging.getLogger("tramo")
@@ -116,6 +117,8 @@ def limiter_for(name: str):
 def general_limit(request: Request, limiters: Limiters = Depends(get_limiters)) -> None:
     limiters.general.check(client_ip(request))
 
+
+init_telemetry(settings)
 
 app = FastAPI(title="Tramo", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(SecurityHeadersMiddleware)

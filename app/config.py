@@ -33,6 +33,9 @@ class Settings:
     general_limit: int = int(os.getenv("TRAMO_GENERAL_LIMIT", "120"))
     general_window: int = int(os.getenv("TRAMO_GENERAL_WINDOW", "60"))
     max_concurrent_analyses: int = int(os.getenv("TRAMO_MAX_CONCURRENT_ANALYSES", "1"))
+    sentry_dsn: str = os.getenv("TRAMO_SENTRY_DSN", "")
+    sentry_environment: str = os.getenv("TRAMO_SENTRY_ENVIRONMENT", "local")
+    trace_content: bool = env_flag("TRAMO_TRACE_CONTENT", False)
 
 
 settings = Settings()
