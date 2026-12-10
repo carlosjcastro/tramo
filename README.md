@@ -180,6 +180,15 @@ On Linux and macOS the activation command is `source .venv/bin/activate`. Open h
 | TRAMO_GENERAL_LIMIT           | 120                    | Other calls allowed per client in each window                                                                          |
 | TRAMO_GENERAL_WINDOW          | 60                     | Length in seconds of the general window                                                                                |
 | TRAMO_MAX_CONCURRENT_ANALYSES | 1                      | Analyses that can run at the same time                                                                                 |
+| TRAMO_SENTRY_DSN              | empty                  | Sentry project DSN. Tracing stays off while it is empty                                                                |
+| TRAMO_SENTRY_ENVIRONMENT      | local                  | Environment name shown in Sentry                                                                                       |
+| TRAMO_TRACE_CONTENT           | false                  | Sends prompts and answers to Sentry. Enable it only with documents you are allowed to share                            |
+
+## Tracing
+
+Tracing is optional and stays off until `TRAMO_SENTRY_DSN` is set. When it is on, every analysis becomes one agent run in Sentry. Each request to the model appears as a chat span with its task, attempt number, tokens, timings and how much of the context window it used. The steps that run as plain code, such as the equivalency rule, the check that removes unverified numbers from the recommendation and the injection check, appear as tool spans under the same run. An answer that does not match the expected structure is marked as a failed span, so retries are easy to spot.
+
+The programs never reach Sentry by default. Only counts, timings and the final verdict are sent. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`.
 
 ## API
 
