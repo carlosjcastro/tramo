@@ -134,3 +134,19 @@ def test_content_is_recorded_only_when_enabled(transport, monkeypatch):
     run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
     chat = next(span for span in collect(transport) if span["attributes"]["sentry.op"] == "gen_ai.chat")
     assert "Bucles" in chat["attributes"]["gen_ai.output.messages"]
+
+
+def test_telemetry_starts_only_with_a_dsn_and_keeps_programs_out_of_events():
+    from app.telemetry import init_telemetry
+
+    assert init_telemetry(dataclasses.replace(config.settings, sentry_dsn="")) is False
+    enabled = dataclasses.replace(config.settings, sentry_dsn="https://key@o0.ingest.sentry.io/0", trace_content=False)
+    try:
+        assert init_telemetry(enabled) is True
+        collection = sentry_sdk.get_client().options["data_collection"]
+        assert collection["http_bodies"] == [] and collection["user_info"] is False
+        assert collection["stack_frame_variables"] is False
+        assert collection["gen_ai"] == {"inputs": False, "outputs": False}
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.init()
