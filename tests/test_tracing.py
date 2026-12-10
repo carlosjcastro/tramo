@@ -1,0 +1,136 @@
+import contextvars
+import dataclasses
+import json
+
+import pytest
+import sentry_sdk
+from sentry_sdk.transport import Transport
+
+from app import config
+from app.advisor import Advisor
+from app.assessment import TopicAssessor
+from app.llm import OllamaLLM
+from app.policy import EquivalencePolicy
+from app.service import EquivalenceService
+from app.topics import TopicExtractor
+
+ORIGIN = '{"topics": ["Bucles", "Arreglos"]}'
+DESTINATION = '{"topics": ["Bucles y ciclos", "Arreglos y objetos"]}'
+ASSESSMENT = json.dumps(
+    {
+        "assessments": [
+            {"target_number": 1, "status": "cubierto", "source_numbers": [1], "reason": "Igual."},
+            {"target_number": 2, "status": "parcial", "source_numbers": [2], "reason": "Parte."},
+        ]
+    }
+)
+RECOMMENDATION = '{"recommendation": "Revisar objetos."}'
+
+
+class CapturingTransport(Transport):
+    def __init__(self, options=None) -> None:
+        super().__init__(options)
+        self.spans: list[dict] = []
+
+    def capture_envelope(self, envelope) -> None:
+        for item in envelope.items:
+            if item.type == "span":
+                self.spans += item.payload.json["items"]
+
+
+class OllamaReply:
+    def __init__(self, content: str) -> None:
+        self.message = type("Message", (), {"content": content})()
+        self.model = "gemma4:e4b"
+        self.prompt_eval_count = 3072
+        self.eval_count = 120
+        self.done_reason = "stop"
+        self.load_duration = 2_000_000
+        self.prompt_eval_duration = 5_000_000
+        self.eval_duration = 9_000_000
+
+
+class OllamaClient:
+    def __init__(self, *replies: str) -> None:
+        self._replies = list(replies)
+
+    def chat(self, **request):
+        return OllamaReply(self._replies.pop(0))
+
+
+@pytest.fixture
+def transport():
+    capturing = CapturingTransport()
+    sentry_sdk.init(dsn="https://key@o0.ingest.sentry.io/0", transport=capturing, traces_sample_rate=1.0)
+    yield capturing
+    sentry_sdk.get_client().close()
+    sentry_sdk.init()
+
+
+def run(*replies: str) -> None:
+    llm = OllamaLLM(OllamaClient(*replies), "gemma4:e4b", 12288, 2)
+    service = EquivalenceService(
+        TopicExtractor(llm), TopicAssessor(llm, 12), Advisor(llm), EquivalencePolicy(0.5), llm.model
+    )
+    events = service.analyze_events("origen", "destino")
+    while True:
+        try:
+            contextvars.copy_context().run(next, events)
+        except StopIteration:
+            return
+
+
+def collect(transport: CapturingTransport) -> list[dict]:
+    sentry_sdk.flush()
+    spans = []
+    for span in transport.spans:
+        attributes = {key: value["value"] for key, value in span["attributes"].items()}
+        spans.append({**span, "attributes": attributes})
+    return spans
+
+
+def test_every_step_hangs_from_one_agent_span_across_stream_chunks(transport):
+    run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
+    spans = collect(transport)
+    agent = next(span for span in spans if span["attributes"]["sentry.op"] == "gen_ai.invoke_agent")
+    children = [span for span in spans if span is not agent]
+    assert agent.get("parent_span_id") is None
+    assert all(span["parent_span_id"] == agent["span_id"] for span in children)
+    assert agent["attributes"]["tramo.verdict"] == "equivalencia_parcial"
+    tasks = [span["attributes"]["tramo.task"] for span in children if span["attributes"]["sentry.op"] == "gen_ai.chat"]
+    assert tasks == ["extract_topics", "extract_topics", "assess_topics", "write_recommendation"]
+    tools = {span["attributes"]["gen_ai.tool.name"] for span in children if "gen_ai.tool.name" in span["attributes"]}
+    assert tools == {"apply_equivalence_rule", "verify_recommendation", "check_injection"}
+
+
+def test_model_spans_report_tokens_and_context_use(transport):
+    run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
+    chat = next(span for span in collect(transport) if span["attributes"]["sentry.op"] == "gen_ai.chat")
+    attributes = chat["attributes"]
+    assert attributes["gen_ai.usage.input_tokens"] == 3072
+    assert attributes["gen_ai.usage.total_tokens"] == 3192
+    assert attributes["tramo.context_used"] == 0.25
+    assert attributes["gen_ai.response.finish_reasons"] == '["stop"]'
+
+
+def test_an_invalid_answer_is_a_failed_model_span_followed_by_a_retry(transport):
+    run(ORIGIN, "no es json", DESTINATION, ASSESSMENT, RECOMMENDATION)
+    chats = [span for span in collect(transport) if span["attributes"]["sentry.op"] == "gen_ai.chat"]
+    failed = [span for span in chats if span["status"] == "error"]
+    assert len(failed) == 1
+    assert failed[0]["attributes"]["error.type"] == "invalid_output"
+    assert chats[2]["attributes"]["tramo.attempt"] == 2
+
+
+def test_document_content_stays_out_of_traces_by_default(transport, monkeypatch):
+    monkeypatch.setattr(config, "settings", dataclasses.replace(config.settings, trace_content=False))
+    run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
+    payload = json.dumps(collect(transport), ensure_ascii=False)
+    assert "Bucles" not in payload and "Revisar objetos" not in payload
+
+
+def test_content_is_recorded_only_when_enabled(transport, monkeypatch):
+    monkeypatch.setattr(config, "settings", dataclasses.replace(config.settings, trace_content=True))
+    run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
+    chat = next(span for span in collect(transport) if span["attributes"]["sentry.op"] == "gen_ai.chat")
+    assert "Bucles" in chat["attributes"]["gen_ai.output.messages"]
