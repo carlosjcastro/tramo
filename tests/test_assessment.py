@@ -77,3 +77,8 @@ def test_counts_and_yields_the_batches_in_order():
     assessor = TopicAssessor(llm, 2)
     assert assessor.batch_count(3) == 2
     assert [len(part) for part in assessor.assess_batches(sources, targets)] == [2, 1]
+
+
+def test_the_model_writes_its_reason_before_choosing_a_status():
+    fields = list(AssessmentBatch.model_json_schema()["$defs"]["Assessment"]["properties"])
+    assert fields.index("reason") < fields.index("status")

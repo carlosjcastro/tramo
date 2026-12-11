@@ -3,7 +3,7 @@ import pytest
 from ollama import ResponseError
 from pydantic import BaseModel
 
-from app.llm import INVALID_OUTPUT, LLMError, OllamaLLM
+from app.llm import COMPACT_JSON, INVALID_OUTPUT, LLMError, OllamaLLM
 from tests.fakes import FakeChatClient
 
 
@@ -86,3 +86,9 @@ def test_forwards_the_think_option_when_configured():
     client = FakeChatClient('{"value": 1}')
     OllamaLLM(client, "fake:model", 4096, think=False).ask("s", "u", Answer)
     assert client.requests[0]["think"] is False
+
+
+def test_asks_for_compact_json_to_spend_fewer_output_tokens():
+    model, client = llm('{"value": 3}')
+    model.ask("sistema", "usuario", Answer)
+    assert client.requests[0]["messages"][0]["content"].endswith(COMPACT_JSON)

@@ -10,6 +10,7 @@ from app.errors import AppError
 
 logger = logging.getLogger("tramo")
 INVALID_OUTPUT = "ai_invalid_output"
+COMPACT_JSON = "Respondé con JSON compacto en una sola línea, sin saltos de línea ni sangrías."
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -53,6 +54,7 @@ class OllamaLLM:
         return self.model in installed or f"{self.model}:latest" in installed
 
     def _attempt(self, system: str, user: str, schema: type[T], check: Callable[[T], None] | None, attempt: int) -> T:
+        system = f"{system} {COMPACT_JSON}"
         with tracing.model_call(self.model, schema.__name__, system, user, self._num_ctx, attempt) as span:
             response = self._client.chat(
                 model=self.model,
@@ -61,13 +63,14 @@ class OllamaLLM:
                 options={"temperature": 0, "num_ctx": self._num_ctx},
                 **self._extra,
             )
-            tracing.record_response(span, response, self._num_ctx)
+            task = tracing.task_name(schema.__name__)
+            tracing.record_response(span, response, self._num_ctx, task)
             try:
                 result = schema.model_validate_json(response.message.content)
                 if check:
                     check(result)
             except ValueError as error:
-                tracing.mark_invalid(span, error)
+                tracing.mark_invalid(span, error, task)
                 raise
             return result
 
