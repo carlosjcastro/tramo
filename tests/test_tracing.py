@@ -31,11 +31,17 @@ class CapturingTransport(Transport):
     def __init__(self, options=None) -> None:
         super().__init__(options)
         self.spans: list[dict] = []
+        self.logs: list[dict] = []
+        self.metrics: list[dict] = []
 
     def capture_envelope(self, envelope) -> None:
         for item in envelope.items:
             if item.type == "span":
                 self.spans += item.payload.json["items"]
+            elif item.type == "log":
+                self.logs += item.payload.json["items"]
+            elif item.type == "trace_metric":
+                self.metrics += item.payload.json["items"]
 
 
 class OllamaReply:
@@ -67,17 +73,18 @@ def transport():
     sentry_sdk.init()
 
 
-def run(*replies: str) -> None:
+def run(*replies: str):
     llm = OllamaLLM(OllamaClient(*replies), "gemma4:e4b", 12288, 2)
     service = EquivalenceService(
         TopicExtractor(llm), TopicAssessor(llm, 12), Advisor(llm), EquivalencePolicy(0.5), llm.model
     )
     events = service.analyze_events("origen", "destino")
+    last = None
     while True:
         try:
-            contextvars.copy_context().run(next, events)
+            last = contextvars.copy_context().run(next, events)
         except StopIteration:
-            return
+            return last
 
 
 def collect(transport: CapturingTransport) -> list[dict]:
@@ -94,13 +101,15 @@ def test_every_step_hangs_from_one_agent_span_across_stream_chunks(transport):
     spans = collect(transport)
     agent = next(span for span in spans if span["attributes"]["sentry.op"] == "gen_ai.invoke_agent")
     children = [span for span in spans if span is not agent]
+    assert {span["attributes"].get("gen_ai.tool.name") for span in children} >= {"check_consistency"}
     assert agent.get("parent_span_id") is None
     assert all(span["parent_span_id"] == agent["span_id"] for span in children)
     assert agent["attributes"]["tramo.verdict"] == "equivalencia_parcial"
+    assert (agent["attributes"]["tramo.covered"], agent["attributes"]["tramo.partial"]) == (1, 1)
     tasks = [span["attributes"]["tramo.task"] for span in children if span["attributes"]["sentry.op"] == "gen_ai.chat"]
     assert tasks == ["extract_topics", "extract_topics", "assess_topics", "write_recommendation"]
     tools = {span["attributes"]["gen_ai.tool.name"] for span in children if "gen_ai.tool.name" in span["attributes"]}
-    assert tools == {"apply_equivalence_rule", "verify_recommendation", "check_injection"}
+    assert tools == {"apply_equivalence_rule", "verify_recommendation", "check_injection", "check_consistency"}
 
 
 def test_model_spans_report_tokens_and_context_use(transport):
@@ -150,3 +159,43 @@ def test_telemetry_starts_only_with_a_dsn_and_keeps_programs_out_of_events():
     finally:
         sentry_sdk.get_client().close()
         sentry_sdk.init()
+
+
+CONTRADICTION = json.dumps(
+    {
+        "assessments": [
+            {"target_number": 1, "reason": "Igual.", "status": "cubierto", "source_numbers": [1]},
+            {
+                "target_number": 2,
+                "reason": "El origen trata arreglos, pero no menciona objetos.",
+                "status": "sin_evidencia",
+                "source_numbers": [],
+            },
+        ]
+    }
+)
+
+
+def test_a_reason_that_contradicts_its_status_is_traced_logged_and_counted(transport, monkeypatch):
+    monkeypatch.setattr(config, "settings", dataclasses.replace(config.settings, trace_content=False))
+    report = run(ORIGIN, DESTINATION, CONTRADICTION, RECOMMENDATION)
+    spans = collect(transport)
+    agent = next(span for span in spans if span["attributes"]["sentry.op"] == "gen_ai.invoke_agent")
+    check = next(span for span in spans if span["attributes"].get("gen_ai.tool.name") == "check_consistency")
+    assert agent["attributes"]["tramo.review_flags_missing"] == 1
+    assert check["attributes"]["gen_ai.tool.call.result"] == "1 topics to review: 2"
+    log = next(log for log in transport.logs if "needs review" in log["body"])
+    assert log["body"].startswith("Topic 2 needs review")
+    assert any("Arreglos y objetos" in warning for warning in report.warnings)
+    assert log["trace_id"] == agent["trace_id"]
+    assert "Arreglos" not in json.dumps(transport.logs, ensure_ascii=False)
+    counted = {metric["name"] for metric in transport.metrics}
+    assert {"tramo.analysis.review_flags", "tramo.model.output_tokens", "tramo.analysis.coverage"} <= counted
+
+
+def test_an_invalid_answer_is_counted_as_a_metric(transport):
+    run(ORIGIN, "no es json", DESTINATION, ASSESSMENT, RECOMMENDATION)
+    collect(transport)
+    invalid = [metric for metric in transport.metrics if metric["name"] == "tramo.model.invalid_output"]
+    assert len(invalid) == 1 and invalid[0]["attributes"]["task"]["value"] == "extract_topics"
+

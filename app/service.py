@@ -3,6 +3,7 @@ from typing import Iterator
 from app import tracing
 from app.advisor import Advisor
 from app.assessment import TopicAssessor
+from app.consistency import find_inconsistencies, inconsistency_warning
 from app.domain import Progress, Report, TopicMatch
 from app.policy import EquivalencePolicy
 from app.sanitize import clean_input, looks_like_injection
@@ -82,6 +83,7 @@ class EquivalenceService:
             yield tracker.event("finished")
             with tracing.under(agent):
                 warnings = self._warnings(source_text, target_text, origin, destination)
+                warnings += self._check_consistency(report.matches, agent)
             by_model = origin.by_model and destination.by_model
             tracing.finish_agent(agent, report, len(origin.topics), by_model, len(warnings))
             yield report.model_copy(update={"recommendation": recommendation, "model": self._model, "warnings": warnings})
@@ -110,6 +112,13 @@ class EquivalenceService:
             report = self._policy.evaluate(matches)
             tracing.tool_result(span, f"Coverage {round(report.coverage * 100)}%, verdict {report.verdict.value}")
         return report
+
+    def _check_consistency(self, matches: list[TopicMatch], agent: object) -> list[str]:
+        with tracing.tool_call("check_consistency", f"{len(matches)} assessed topics") as span:
+            flagged = find_inconsistencies(matches)
+            tracing.record_review_flags(agent, span, flagged)
+        warning = inconsistency_warning(flagged)
+        return [warning] if warning else []
 
     def _warnings(self, source_text: str, target_text: str, origin: Extraction, destination: Extraction) -> list[str]:
         warnings = []

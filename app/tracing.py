@@ -5,9 +5,12 @@ from contextvars import ContextVar
 from typing import Any
 
 import sentry_sdk
+from sentry_sdk import logger as sentry_logger
+from sentry_sdk import metrics
 from sentry_sdk.traces import SpanStatus
 
 from app import config
+from app.consistency import Inconsistency
 from app.domain import Report, Status
 
 AGENT_NAME = "Tramo"
@@ -22,6 +25,10 @@ TASKS = {
 }
 
 _parent: ContextVar[Any] = ContextVar("tramo_trace_parent", default=None)
+
+
+def task_name(schema: str) -> str:
+    return TASKS.get(schema, schema)
 
 
 def content_enabled() -> bool:
@@ -96,9 +103,14 @@ def finish_agent(span: Any, report: Report, origin_topics: int, by_model: bool, 
             "tramo.verdict": report.verdict.value,
             "tramo.extracted_by_model": by_model,
             "tramo.warnings": warnings,
+            "tramo.covered": counts[Status.covered],
+            "tramo.partial": counts[Status.partial],
+            "tramo.missing": counts[Status.missing],
             "gen_ai.output.messages": messages(("assistant", summary)),
         }
     )
+    metrics.distribution("tramo.analysis.coverage", report.coverage, attributes={"verdict": report.verdict.value})
+    metrics.distribution("tramo.analysis.destination_topics", len(report.matches))
 
 
 @contextmanager
@@ -110,7 +122,7 @@ def model_call(model: str, schema: str, system: str, user: str, num_ctx: int, at
         "gen_ai.provider.name": PROVIDER,
         "gen_ai.request.model": model,
         "gen_ai.request.temperature": 0.0,
-        "tramo.task": TASKS.get(schema, schema),
+        "tramo.task": task_name(schema),
         "tramo.attempt": attempt,
         "tramo.num_ctx": num_ctx,
         "tramo.prompt_chars": len(system) + len(user),
@@ -126,7 +138,7 @@ def milliseconds(value: int | None) -> float | None:
     return None if value is None else round(value / NANOSECONDS_PER_MS, 1)
 
 
-def record_response(span: Any, response: Any, num_ctx: int) -> None:
+def record_response(span: Any, response: Any, num_ctx: int, task: str) -> None:
     input_tokens = getattr(response, "prompt_eval_count", None)
     output_tokens = getattr(response, "eval_count", None)
     values = {
@@ -147,11 +159,20 @@ def record_response(span: Any, response: Any, num_ctx: int) -> None:
     if content_enabled():
         values["gen_ai.output.messages"] = messages(("assistant", response.message.content))
     span.set_attributes({key: value for key, value in values.items() if value is not None})
+    tags = {"task": task, "model": values["gen_ai.response.model"] or "unknown"}
+    if output_tokens is not None:
+        metrics.distribution("tramo.model.output_tokens", output_tokens, attributes=tags)
+    if input_tokens is not None:
+        metrics.distribution("tramo.model.input_tokens", input_tokens, attributes=tags)
+    if values["tramo.eval_ms"] is not None:
+        metrics.distribution("tramo.model.generation_time", values["tramo.eval_ms"], unit="millisecond", attributes=tags)
 
 
-def mark_invalid(span: Any, error: Exception) -> None:
+def mark_invalid(span: Any, error: Exception, task: str) -> None:
     fail(span, "invalid_output")
     span.set_attribute("tramo.invalid_reason", str(error)[:RESULT_CHARS])
+    metrics.count("tramo.model.invalid_output", 1, attributes={"task": task})
+    sentry_logger.warning("Model returned an invalid answer for {task}", task=task)
 
 
 @contextmanager
@@ -169,3 +190,26 @@ def tool_call(name: str, arguments: str) -> Iterator[Any]:
 
 def tool_result(span: Any, result: str) -> None:
     span.set_attribute("gen_ai.tool.call.result", result[:RESULT_CHARS])
+
+
+def record_review_flags(agent: Any, tool: Any, flagged: list[Inconsistency]) -> None:
+    by_status = {status: sum(item.status is status for item in flagged) for status in (Status.missing, Status.covered)}
+    agent.set_attributes(
+        {
+            "tramo.review_flags_missing": by_status[Status.missing],
+            "tramo.review_flags_covered": by_status[Status.covered],
+        }
+    )
+    numbers = ", ".join(str(item.number) for item in flagged)
+    tool_result(tool, f"{len(flagged)} topics to review" + (f": {numbers}" if flagged else ""))
+    for status, total in by_status.items():
+        metrics.count("tramo.analysis.review_flags", total, attributes={"status": status.value})
+    for item in flagged:
+        details: dict[str, Any] = {"topic_number": item.number, "status": item.status.value}
+        if content_enabled():
+            details["topic"] = item.topic
+            details["reason"] = item.reason
+        sentry_logger.warning(
+            "Topic {topic_number} needs review: its reason describes a partial match but it was marked {status}",
+            **details,
+        )
