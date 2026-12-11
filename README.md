@@ -188,7 +188,21 @@ On Linux and macOS the activation command is `source .venv/bin/activate`. Open h
 
 Tracing is optional and stays off until `TRAMO_SENTRY_DSN` is set. When it is on, every analysis becomes one agent run in Sentry. Each request to the model appears as a chat span with its task, attempt number, tokens, timings and how much of the context window it used. The steps that run as plain code, such as the equivalency rule, the check that removes unverified numbers from the recommendation and the injection check, appear as tool spans under the same run. An answer that does not match the expected structure is marked as a failed span, so retries are easy to spot.
 
-The programs never reach Sentry by default. Only counts, timings and the final verdict are sent. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`.
+Tramo also flags assessments whose reason describes a partial match while the status says something else, such as a topic marked without evidence whose reason says the origin mentions part of it. The rule is a plain text check and it also catches reasons that mention unrelated content, so the report states what it found instead of calling it a contradiction, and asks the professor to check whether the topic should be partial. In Sentry the check is a tool span with the flagged topics, each flag is a warning log in the same trace, and the agent run records how many there were.
+
+The SDK also sends metrics that can be charted in a dashboard or used in alerts:
+
+| Metric | Type | Attributes |
+| --- | --- | --- |
+| tramo.model.output_tokens | distribution | task, model |
+| tramo.model.input_tokens | distribution | task, model |
+| tramo.model.generation_time | distribution, milliseconds | task, model |
+| tramo.model.invalid_output | counter | task |
+| tramo.analysis.review_flags | counter | status |
+| tramo.analysis.coverage | distribution | verdict |
+| tramo.analysis.destination_topics | distribution | none |
+
+The programs never reach Sentry by default. Only counts, timings and the final verdict are sent, and the SDK is configured not to collect request bodies or local variables. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`.
 
 ## API
 
