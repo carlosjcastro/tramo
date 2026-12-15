@@ -6,6 +6,8 @@
 [![Read the post on DEV](https://img.shields.io/badge/Read_the_post-DEV-0A0A0A?style=for-the-badge&logo=devdotto&logoColor=white)](https://dev.to/carlosjcastrog/i-taught-gemma-4-to-read-university-syllabi-so-professors-dont-have-to-10f1)
 [![License MIT](https://img.shields.io/badge/License-MIT-f2c200?style=for-the-badge&labelColor=1b1d1f)](LICENSE)
 [![Gemma 4 with Ollama](https://img.shields.io/badge/Gemma_4-Ollama-1b1d1f?style=for-the-badge&labelColor=f2c200)](https://ollama.com)
+[![Watch the Sentry demo on YouTube](https://img.shields.io/badge/Sentry_demo-YouTube-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtu.be/XtseW0mG3O4)
+[![Read the Sentry post on DEV](https://img.shields.io/badge/Sentry_post-DEV-0A0A0A?style=for-the-badge&logo=devdotto&logoColor=white)](https://dev.to/carlosjcastrog/i-tried-to-cut-my-local-agents-input-tokens-and-sentry-showed-me-the-problem-was-what-it-wrote-33bj)
 
 Tramo compares the analytic program of a subject a student has already passed with the program of the subject they want recognized, and drafts an equivalency report for the professor who reviews the case. It runs entirely on the computer of whoever uses it, with an open weights model served by Ollama, so the documents never leave the machine.
 
@@ -188,7 +190,11 @@ On Linux and macOS the activation command is `source .venv/bin/activate`. Open h
 
 Tracing is optional and stays off until `TRAMO_SENTRY_DSN` is set. When it is on, every analysis becomes one agent run in Sentry. Each request to the model appears as a chat span with its task, attempt number, tokens, timings and how much of the context window it used. The steps that run as plain code, such as the equivalency rule, the check that removes unverified numbers from the recommendation and the injection check, appear as tool spans under the same run. An answer that does not match the expected structure is marked as a failed span, so retries are easy to spot.
 
+![Agent Activity timeline of one Tramo run in Sentry, with every model call and its tokens and every tool call in order](docs/screenshots/sentry/13-agent-activity-timeline.png)
+
 Tramo also flags assessments whose reason describes a partial match while the status says something else, such as a topic marked without evidence whose reason says the origin mentions part of it. The rule is a plain text check and it also catches reasons that mention unrelated content, so the report states what it found instead of calling it a contradiction, and asks the professor to check whether the topic should be partial. In Sentry the check is a tool span with the flagged topics, each flag is a warning log in the same trace, and the agent run records how many there were.
+
+![The consistency check span in Sentry listing the topics to review](docs/screenshots/sentry/07-review-flags-span.png)
 
 The SDK also sends metrics that can be charted in a dashboard or used in alerts:
 
@@ -201,6 +207,8 @@ The SDK also sends metrics that can be charted in a dashboard or used in alerts:
 | tramo.analysis.review_flags | counter | status |
 | tramo.analysis.coverage | distribution | verdict |
 | tramo.analysis.destination_topics | distribution | none |
+
+![Sentry dashboard for Tramo with output tokens by task, generation time by task, review flags, analysis duration and output tokens per assessment batch](docs/screenshots/sentry/09-tramo-sentry-dashboard.png)
 
 The programs never reach Sentry by default. Only counts, timings and the final verdict are sent, and the SDK is configured not to collect request bodies or local variables. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`.
 
@@ -236,6 +244,9 @@ app/guards.py       body size limit and security headers
 app/ratelimit.py    per client limits and analysis gate
 app/clientip.py     client address
 app/sanitize.py     input cleaning and prompt injection detection
+app/consistency.py  review flags for reasons that disagree with their status
+app/telemetry.py    Sentry setup and privacy settings
+app/tracing.py      agent, chat and tool spans, logs and metrics
 app/static/         web interface
 scripts/            benchmark of the model options
 samples/            partly simulated example programs
@@ -247,7 +258,7 @@ The interface in `app/static/` is split by responsibility. `app.js` wires the pa
 
 ## Tests
 
-The test suite has 119 tests covering the equivalency policy, the assessment and the advisor, the topic extraction and its fallback, file extraction and its hardening, the sanitization of inputs, the rate limits and the HTTP interface. Run it with `python -m pytest`. The tests use fake model clients, so they run quickly and without Ollama.
+The test suite has 135 tests covering the equivalency policy, the assessment and the advisor, the topic extraction and its fallback, file extraction and its hardening, the sanitization of inputs, the rate limits, the HTTP interface, and the tracing, logs, metrics, privacy settings and review flags. Run it with `python -m pytest`. The tests use fake model clients, so they run quickly and without Ollama, and they never report to Sentry because `tests/conftest.py` clears the DSN.
 
 ## Use by universities and faculties
 
@@ -269,6 +280,8 @@ The prompts still need calibration against real study plans and the official equ
 ## Context
 
 Tramo was built for the DEV Hacktoberfest Open Source AI Challenge, Week 3, whose theme "Slow and Steady" rewards tools that take over a tedious task. It uses Gemma 4 as an open weights model with local inference through Ollama.
+
+The tracing, the review flags, the logs, the metrics and the alert were added in December 2026 for the DEV Sentry Agent Tracing Challenge, and the [post about it](https://dev.to/carlosjcastrog/i-tried-to-cut-my-local-agents-input-tokens-and-sentry-showed-me-the-problem-was-what-it-wrote-33bj) explains what the traces showed.
 
 ## Author
 
