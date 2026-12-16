@@ -198,19 +198,21 @@ Tramo also flags assessments whose reason describes a partial match while the st
 
 The SDK also sends metrics that can be charted in a dashboard or used in alerts:
 
-| Metric | Type | Attributes |
-| --- | --- | --- |
-| tramo.model.output_tokens | distribution | task, model |
-| tramo.model.input_tokens | distribution | task, model |
-| tramo.model.generation_time | distribution, milliseconds | task, model |
-| tramo.model.invalid_output | counter | task |
-| tramo.analysis.review_flags | counter | status |
-| tramo.analysis.coverage | distribution | verdict |
-| tramo.analysis.destination_topics | distribution | none |
+| Metric                            | Type                       | Attributes  |
+| --------------------------------- | -------------------------- | ----------- |
+| tramo.model.output_tokens         | distribution               | task, model |
+| tramo.model.input_tokens          | distribution               | task, model |
+| tramo.model.generation_time       | distribution, milliseconds | task, model |
+| tramo.model.invalid_output        | counter                    | task        |
+| tramo.analysis.review_flags       | counter                    | status      |
+| tramo.analysis.coverage           | distribution               | verdict     |
+| tramo.analysis.destination_topics | distribution               | none        |
 
 ![Sentry dashboard for Tramo with output tokens by task, generation time by task, review flags, analysis duration and output tokens per assessment batch](docs/screenshots/sentry/09-tramo-sentry-dashboard.png)
 
-The programs never reach Sentry by default. Only counts, timings and the final verdict are sent, and the SDK is configured not to collect request bodies or local variables. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`.
+The programs never reach Sentry by default, because only counts, timings and the final verdict are sent, and the SDK is configured not to collect request bodies, local variables or user data. Prompts and answers are added only when `TRAMO_TRACE_CONTENT=true`, which is meant for public sample documents like the ones in `samples/`. The same flag decides whether the error message of an invalid model answer is recorded, because those messages quote part of the answer, and without it only the error type is kept, such as `json_invalid`.
+
+To keep the person using Tramo and their computer out of Sentry, the SDK runs with an empty server name instead of the machine hostname, error events keep relative file paths instead of absolute ones that can include the user's folder, and request headers that carry the client IP behind a proxy, such as `X-Forwarded-For` and `X-Real-IP`, are filtered.
 
 ## API
 
@@ -258,7 +260,7 @@ The interface in `app/static/` is split by responsibility. `app.js` wires the pa
 
 ## Tests
 
-The test suite has 135 tests covering the equivalency policy, the assessment and the advisor, the topic extraction and its fallback, file extraction and its hardening, the sanitization of inputs, the rate limits, the HTTP interface, and the tracing, logs, metrics, privacy settings and review flags. Run it with `python -m pytest`. The tests use fake model clients, so they run quickly and without Ollama, and they never report to Sentry because `tests/conftest.py` clears the DSN.
+The test suite has 137 tests covering the equivalency policy, the assessment and the advisor, the topic extraction and its fallback, file extraction and its hardening, the sanitization of inputs, the rate limits, the HTTP interface, and the tracing, logs, metrics, privacy settings and review flags. Run it with `python -m pytest`. The tests use fake model clients, so they run quickly and without Ollama, and they never report to Sentry because `tests/conftest.py` clears the DSN.
 
 ## Use by universities and faculties
 
@@ -282,6 +284,8 @@ The prompts still need calibration against real study plans and the official equ
 Tramo was built for the DEV Hacktoberfest Open Source AI Challenge, Week 3, whose theme "Slow and Steady" rewards tools that take over a tedious task. It uses Gemma 4 as an open weights model with local inference through Ollama.
 
 The tracing, the review flags, the logs, the metrics and the alert were added in December 2026 for the DEV Sentry Agent Tracing Challenge, and the [post about it](https://dev.to/carlosjcastrog/i-tried-to-cut-my-local-agents-input-tokens-and-sentry-showed-me-the-problem-was-what-it-wrote-33bj) explains what the traces showed.
+
+A privacy review on December 16, prompted by a comment on that post, found that the first configuration still sent the computer's hostname, absolute file paths in error events, client IP headers when running behind a proxy and fragments of invalid model answers. The Tracing section describes how each of them is now kept out of Sentry.
 
 ## Author
 
