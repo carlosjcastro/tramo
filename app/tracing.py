@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from typing import Any
 
 import sentry_sdk
+from pydantic import ValidationError
 from sentry_sdk import logger as sentry_logger
 from sentry_sdk import metrics
 from sentry_sdk.traces import SpanStatus
@@ -168,9 +169,15 @@ def record_response(span: Any, response: Any, num_ctx: int, task: str) -> None:
         metrics.distribution("tramo.model.generation_time", values["tramo.eval_ms"], unit="millisecond", attributes=tags)
 
 
+def invalid_reason(error: Exception) -> str:
+    if isinstance(error, ValidationError) and not content_enabled():
+        return ", ".join(sorted({item["type"] for item in error.errors()}))
+    return str(error)[:RESULT_CHARS]
+
+
 def mark_invalid(span: Any, error: Exception, task: str) -> None:
     fail(span, "invalid_output")
-    span.set_attribute("tramo.invalid_reason", str(error)[:RESULT_CHARS])
+    span.set_attribute("tramo.invalid_reason", invalid_reason(error))
     metrics.count("tramo.model.invalid_output", 1, attributes={"task": task})
     sentry_logger.warning("Model returned an invalid answer for {task}", task=task)
 

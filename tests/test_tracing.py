@@ -4,6 +4,7 @@ import json
 
 import pytest
 import sentry_sdk
+from sentry_sdk.integrations._wsgi_common import _filter_headers
 from sentry_sdk.transport import Transport
 
 from app import config
@@ -138,6 +139,15 @@ def test_document_content_stays_out_of_traces_by_default(transport, monkeypatch)
     assert "Bucles" not in payload and "Revisar objetos" not in payload
 
 
+def test_an_invalid_answer_stays_out_of_traces_by_default(transport, monkeypatch):
+    monkeypatch.setattr(config, "settings", dataclasses.replace(config.settings, trace_content=False))
+    run(ORIGIN, '{"topics": ["Recursividad avanzada"', DESTINATION, ASSESSMENT, RECOMMENDATION)
+    spans = collect(transport)
+    assert "Recursividad" not in json.dumps(spans, ensure_ascii=False)
+    failed = next(span for span in spans if span["status"] == "error")
+    assert failed["attributes"]["tramo.invalid_reason"] == "json_invalid"
+
+
 def test_content_is_recorded_only_when_enabled(transport, monkeypatch):
     monkeypatch.setattr(config, "settings", dataclasses.replace(config.settings, trace_content=True))
     run(ORIGIN, DESTINATION, ASSESSMENT, RECOMMENDATION)
@@ -156,6 +166,10 @@ def test_telemetry_starts_only_with_a_dsn_and_keeps_programs_out_of_events():
         assert collection["http_bodies"] == [] and collection["user_info"] is False
         assert collection["stack_frame_variables"] is False
         assert collection["gen_ai"] == {"inputs": False, "outputs": False}
+        assert sentry_sdk.get_client().options["server_name"] == ""
+        headers = _filter_headers({"X-Forwarded-For": "203.0.113.7", "X-Real-IP": "203.0.113.7", "Accept": "*/*"})
+        assert headers["X-Forwarded-For"] == headers["X-Real-IP"] == "[Filtered]"
+        assert headers["Accept"] == "*/*"
     finally:
         sentry_sdk.get_client().close()
         sentry_sdk.init()
@@ -199,3 +213,15 @@ def test_an_invalid_answer_is_counted_as_a_metric(transport):
     invalid = [metric for metric in transport.metrics if metric["name"] == "tramo.model.invalid_output"]
     assert len(invalid) == 1 and invalid[0]["attributes"]["task"]["value"] == "extract_topics"
 
+
+def test_error_events_keep_relative_paths_only():
+    from app.telemetry import without_local_paths
+
+    frame = {"filename": "app/service.py", "abs_path": "C:\\Users\\Ana Perez\\tramo\\app\\service.py"}
+    event = {
+        "exception": {"values": [{"stacktrace": {"frames": [dict(frame)]}}]},
+        "threads": {"values": [{"stacktrace": {"frames": [dict(frame)]}}]},
+    }
+    cleaned = without_local_paths(event, {})
+    assert "Ana Perez" not in json.dumps(cleaned)
+    assert cleaned["exception"]["values"][0]["stacktrace"]["frames"][0]["filename"] == "app/service.py"
